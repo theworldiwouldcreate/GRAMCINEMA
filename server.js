@@ -60,6 +60,13 @@ function setCached(map, key, data, ttl = CACHE_TTL_MS) {
 // ==========================================
 // CONFIG ENCODING / DECODING
 // ==========================================
+function cleanToken(raw) {
+  return String(raw || "")
+    .trim()
+    .replace(/^Bearer\s+/i, "")
+    .trim();
+}
+
 function decodeConfig(configStr) {
   if (!configStr) return null;
   try {
@@ -67,7 +74,7 @@ function decodeConfig(configStr) {
     const json = Buffer.from(normalized, "base64").toString("utf8");
     const parsed = JSON.parse(json);
     return {
-      token: String(parsed.token || "").trim(),
+      token: cleanToken(parsed.token),
       enable2160p: parsed.enable2160p !== false,
       enable1080p: parsed.enable1080p !== false,
       enable720p: parsed.enable720p === true,
@@ -78,16 +85,24 @@ function decodeConfig(configStr) {
 }
 
 // ==========================================
-// SCRAPER & HELPER LOGIC
+// HTTP & SCRAPER HELPERS
 // ==========================================
-async function httpGetJson(url, options) {
+async function httpGetJsonWithStatus(url, options) {
   try {
     const res = await fetch(url, options || {});
-    if (!res.ok) return null;
-    return await res.json();
-  } catch {
-    return null;
+    if (!res.ok) {
+      return { ok: false, status: res.status, data: null };
+    }
+    const data = await res.json();
+    return { ok: true, status: res.status, data };
+  } catch (err) {
+    return { ok: false, status: 0, data: null, networkError: err.message };
   }
+}
+
+async function httpGetJson(url, options) {
+  const res = await httpGetJsonWithStatus(url, options);
+  return res.ok ? res.data : null;
 }
 
 function formatFileSize(bytes) {
@@ -145,15 +160,27 @@ function scoreFileMatch(fileName, metadata, mediaType, season, episode) {
     }
   }
 
+  // Match S01E07, S01 E07, S1E7, 1x07, or Episode 07
   if (mediaType === "tv" && season != null && episode != null) {
-    const s = String(season).padStart(2, "0");
-    const e = String(episode).padStart(2, "0");
-    const sePattern = new RegExp(`\\bs${s}e${e}\\b`, "i");
-    const xPattern = new RegExp(`\\b${Number(season)}x${e}\\b`, "i");
-    if (sePattern.test(normFile) || xPattern.test(normFile)) {
-      score += 30;
-    } else if (/\bs\d{1,2}e\d{1,2}\b/i.test(normFile)) {
-      score -= 40;
+    const sPad = String(season).padStart(2, "0");
+    const ePad = String(episode).padStart(2, "0");
+    const sRaw = String(Number(season));
+    const eRaw = String(Number(episode));
+
+    const exactSePatterns = [
+      new RegExp(`\\bs0?${sRaw}\\s*e0?${eRaw}\\b`, "i"), // S01E07, S01 E07, S1E7
+      new RegExp(`\\b${sRaw}x0?${eRaw}\\b`, "i"),        // 1x07, 1x7
+      new RegExp(`\\bseason\\s*0?${sRaw}\\b.*\\b(?:ep|episode)\\s*0?${eRaw}\\b`, "i"),
+    ];
+
+    const anyOtherEpisodePattern = /\bs\d{1,2}\s*e\d{1,2}\b|\b\d{1,2}x\d{1,2}\b/i;
+
+    if (exactSePatterns.some((rx) => rx.test(normFile))) {
+      score += 45;
+    } else if (anyOtherEpisodePattern.test(normFile)) {
+      score -= 60; // Strongly penalize wrong episode of the same show
+    } else if (new RegExp(`\\b(?:ep|episode|e)\\s*${ePad}\\b`, "i").test(normFile)) {
+      score += 20;
     }
   }
 
@@ -162,7 +189,7 @@ function scoreFileMatch(fileName, metadata, mediaType, season, episode) {
 
 function selectRelevantFiles(fileEntries, metadata, mediaType, season, episode) {
   const videoFiles = fileEntries.filter(
-    (f) => f && f.file_name && /\.(mkv|mp4)$/i.test(f.file_name.trim())
+    (f) => f && f.file_name && /\.(mkv|mp4|avi|webm)$/i.test(f.file_name.trim())
   );
   if (videoFiles.length === 0) return [];
 
@@ -172,6 +199,15 @@ function selectRelevantFiles(fileEntries, metadata, mediaType, season, episode) 
       score: scoreFileMatch(file.file_name, metadata, mediaType, season, episode),
     }))
     .sort((a, b) => b.score - a.score);
+
+  // For TV episodes, avoid returning completely wrong episodes
+  if (mediaType === "tv") {
+    const validEpMatches = scored.filter((item) => item.score >= 40);
+    if (validEpMatches.length > 0) {
+      return validEpMatches.slice(0, MAX_LINKS).map((i) => i.file);
+    }
+    return [];
+  }
 
   const strongMatches = scored.filter((item) => item.score >= 55);
   if (strongMatches.length > 0) return strongMatches.slice(0, MAX_LINKS).map((i) => i.file);
@@ -235,7 +271,6 @@ function buildStreamResult(rawFilename, streamUrl, sizeLabel) {
 
   const cleanUrl = streamUrl.replace(/ /g, "%20");
 
-  // Formatted for both Stremio & Nuvio clients
   return {
     name: mainTitle,
     title: `${metaBlock}\n📁 ${rawFilename}`,
@@ -283,15 +318,11 @@ function applyResolutionFilter(streams, settings) {
   });
 }
 
-// Convert IMDb ID (tt1234567) or tmdb:12345 into numeric TMDB ID
 async function resolveToTmdbId(rawId, mediaType) {
   const str = String(rawId || "").trim();
-  if (str.startsWith("tmdb:")) {
-    return str.replace("tmdb:", "");
-  }
-  if (/^\d+$/.test(str)) {
-    return str;
-  }
+  if (str.startsWith("tmdb:")) return str.replace("tmdb:", "");
+  if (/^\d+$/.test(str)) return str;
+
   if (str.startsWith("tt")) {
     const cacheKey = `${mediaType}:${str}`;
     const cached = getCached(idMapCache, cacheKey);
@@ -305,7 +336,7 @@ async function resolveToTmdbId(rawId, mediaType) {
     const list = mediaType === "tv" ? data.tv_results : data.movie_results;
     if (list && list.length > 0 && list[0].id) {
       const tmdbId = String(list[0].id);
-      setCached(idMapCache, cacheKey, tmdbId, 1000 * 60 * 60 * 24); // 24h cache
+      setCached(idMapCache, cacheKey, tmdbId, 1000 * 60 * 60 * 24);
       return tmdbId;
     }
   }
@@ -346,8 +377,34 @@ async function resolveStreamLinks(candidates, requestHeaders) {
     .map((r) => r.value);
 }
 
+// ==========================================
+// MULTI-QUERY SEARCH CORE
+// ==========================================
+function buildSearchQueries(metadata, mediaType, season, episode) {
+  const queries = [];
+  const cleanTitle = metadata.title.replace(/[:\-–—]/g, " ").replace(/\s+/g, " ").trim();
+
+  if (mediaType === "tv") {
+    const s = String(season).padStart(2, "0");
+    const e = String(episode).padStart(2, "0");
+    queries.push(`${cleanTitle} S${s}E${e}`);
+    queries.push(`${cleanTitle} ${metadata.year} S${s}E${e}`.trim());
+    queries.push(`${cleanTitle} S${s} E${e}`);
+    queries.push(`${cleanTitle} S${s}`);
+    queries.push(`${cleanTitle}`);
+  } else {
+    queries.push(`${cleanTitle} ${metadata.year}`.trim());
+    queries.push(`${cleanTitle}`);
+  }
+
+  return [...new Set(queries)];
+}
+
 async function fetchStreamsCore({ tmdbId, mediaType, season, episode, token, forceRefresh = false }) {
-  if (!token) return { streams: [], cached: false, error: "Missing GramCinema cookie/token" };
+  const normalizedToken = cleanToken(token);
+  if (!normalizedToken) {
+    return { streams: [], cached: false, error: "Missing GramCinema cookie/token" };
+  }
 
   const cacheKey = `${mediaType}:${tmdbId}:${season || 0}:${episode || 0}`;
   if (!forceRefresh) {
@@ -362,32 +419,59 @@ async function fetchStreamsCore({ tmdbId, mediaType, season, episode, token, for
     return { streams: [], cached: false, error: "TMDB metadata not found" };
   }
 
-  let searchQuery = `${metadata.title} ${metadata.year}`.trim();
-  if (mediaType === "tv") {
-    const s = String(season).padStart(2, "0");
-    const e = String(episode).padStart(2, "0");
-    searchQuery += ` S${s}E${e}`;
-  }
-
   const requestHeaders = {
     "User-Agent":
       "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0.1 Mobile/15E148 Safari/604.1",
     Accept: "*/*",
-    Authorization: `Bearer ${token}`,
+    Authorization: `Bearer ${normalizedToken}`,
     Origin: "https://bollywood.eu.org",
     Referer: REFERER,
   };
 
-  const searchData = await httpGetJson(
-    `${HH_API}/mix_media_files/search?q=${encodeURIComponent(searchQuery)}&page=1`,
-    { headers: requestHeaders }
-  );
+  const queries = buildSearchQueries(metadata, mediaType, season, episode);
+  let candidates = [];
+  let lastHttpStatus = 200;
 
-  if (!searchData || !searchData.files || searchData.files.length === 0) {
-    return { streams: [], cached: false, metadata };
+  for (const q of queries) {
+    const searchRes = await httpGetJsonWithStatus(
+      `${HH_API}/mix_media_files/search?q=${encodeURIComponent(q)}&page=1`,
+      { headers: requestHeaders }
+    );
+
+    if (!searchRes.ok) {
+      lastHttpStatus = searchRes.status;
+      if (searchRes.status === 401 || searchRes.status === 403) {
+        return {
+          streams: [],
+          cached: false,
+          error: `Token rejected by GramCinema API (HTTP ${searchRes.status}). Check your cookie/token.`,
+        };
+      }
+      continue;
+    }
+
+    const files = (searchRes.data && searchRes.data.files) || [];
+    if (files.length > 0) {
+      const matched = selectRelevantFiles(files, metadata, mediaType, season, episode);
+      if (matched.length > 0) {
+        candidates = matched;
+        break;
+      }
+    }
   }
 
-  const candidates = selectRelevantFiles(searchData.files, metadata, mediaType, season, episode);
+  if (candidates.length === 0) {
+    return {
+      streams: [],
+      cached: false,
+      metadata,
+      error:
+        lastHttpStatus !== 200
+          ? `Upstream API error (HTTP ${lastHttpStatus})`
+          : `No matching files found on GramCinema for "${metadata.title}"`,
+    };
+  }
+
   const rawStreams = await resolveStreamLinks(candidates, requestHeaders);
   const sortedStreams = deduplicateByUrl(sortStreamsByResolution(rawStreams));
 
@@ -395,7 +479,12 @@ async function fetchStreamsCore({ tmdbId, mediaType, season, episode, token, for
     setCached(streamCache, cacheKey, sortedStreams);
   }
 
-  return { streams: sortedStreams, cached: false, metadata };
+  return {
+    streams: sortedStreams,
+    cached: false,
+    metadata,
+    error: sortedStreams.length === 0 ? "Found files, but genLink failed to generate playable URLs." : null,
+  };
 }
 
 // ==========================================
@@ -404,7 +493,7 @@ async function fetchStreamsCore({ tmdbId, mediaType, season, episode, token, for
 function buildManifest(configured) {
   return {
     id: "org.gramcinema.addon",
-    version: "1.2.0",
+    version: "1.2.1",
     name: configured ? "GRAM • Configured" : "GRAM • Setup Required",
     description: "GramCinema • Up-to 4K • Movie & TV Streams for Stremio & Nuvio",
     resources: ["stream"],
@@ -441,8 +530,8 @@ app.get("/:config/stream/:type/:id.json", async (req, res) => {
       return res.json({ streams: [] });
     }
 
-    const stremioType = req.params.type; // "movie" or "series"
-    const rawId = decodeURIComponent(req.params.id); // e.g., "tt1375666" or "tt0944947:1:1"
+    const stremioType = req.params.type;
+    const rawId = decodeURIComponent(req.params.id);
     const parts = rawId.split(":");
 
     let baseId = parts[0];
@@ -525,7 +614,7 @@ app.post("/api/cache/fetch", async (req, res) => {
     mediaType: normalizedType,
     season: normalizedType === "tv" ? Number(season || 1) : null,
     episode: normalizedType === "tv" ? Number(episode || 1) : null,
-    token: String(token).trim(),
+    token: cleanToken(token),
     forceRefresh: Boolean(forceRefresh),
   });
 
