@@ -1,0 +1,16 @@
+{
+  "name": "gramcinema",
+  "version": "1.2.0",
+  "description": "GramCinema Stremio & Nuvio Addon with Config UI and Search/Cache",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.19.2"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
